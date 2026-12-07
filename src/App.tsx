@@ -103,6 +103,65 @@ function formatTimer(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+async function fetchJsonWithRetry<T>(
+  url: string,
+  init?: RequestInit,
+  attempts = 3
+): Promise<T> {
+  let lastError: Error | null = null;
+
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, {
+        cache: 'no-store',
+        ...init,
+      });
+      const contentType = res.headers.get('content-type') ?? '';
+      const isJson = contentType.includes('application/json');
+
+      if (!res.ok) {
+        let serverMessage = '';
+        if (isJson) {
+          try {
+            const errBody = (await res.json()) as { error?: string };
+            if (errBody?.error) serverMessage = errBody.error;
+          } catch {
+            // ignore
+          }
+        }
+        const shouldRetry = res.status >= 500 || res.status === 404;
+        const err = new Error(serverMessage || `HTTP ${res.status}`);
+        if (shouldRetry && i < attempts - 1) {
+          lastError = err;
+          await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+          continue;
+        }
+        throw err;
+      }
+
+      if (!isJson) {
+        const err = new Error('Respons server bukan JSON.');
+        if (i < attempts - 1) {
+          lastError = err;
+          await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+          continue;
+        }
+        throw err;
+      }
+
+      return (await res.json()) as T;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error('Koneksi terputus');
+      if (i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+        continue;
+      }
+    }
+  }
+
+  throw lastError ?? new Error('Gagal menghubungi server.');
+}
+
 export default function App() {
   const [phase, setPhase] = useState<Phase>('welcome');
   const [studentName, setStudentName] = useState('');
@@ -157,6 +216,7 @@ export default function App() {
   const attemptCountRef = useRef(attemptCount);
   const teacherTokenRef = useRef<string | null>(teacherToken);
   const violationsRef = useRef(violations);
+  const preloadedQuestionsRef = useRef<Partial<Record<ExamPresetId, PublicQuestionItem[]>>>({});
 
   questionsRef.current = questions;
   answersRef.current = answers;
@@ -166,6 +226,29 @@ export default function App() {
   attemptCountRef.current = attemptCount;
   teacherTokenRef.current = teacherToken;
   violationsRef.current = violations;
+
+  useEffect(() => {
+    let cancelled = false;
+    const warmPreset = async (presetId: ExamPresetId) => {
+      try {
+        const data = await fetchJsonWithRetry<{ questions: PublicQuestionItem[] }>(
+          `/api/exam/questions?preset=${encodeURIComponent(presetId)}`,
+          undefined,
+          3
+        );
+        if (!cancelled && Array.isArray(data.questions) && data.questions.length > 0) {
+          preloadedQuestionsRef.current[presetId] = data.questions;
+        }
+      } catch {
+        // Silent background warmup; startNewExam will handle errors visibly if still unreachable
+      }
+    };
+    void warmPreset('remedial_xi_soshum');
+    void warmPreset('remedial_x_ekonomi');
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const activePresetObj = useMemo(
     () => EXAM_PRESETS.find((p) => p.id === selectedPreset) ?? EXAM_PRESETS[0],
@@ -371,22 +454,20 @@ export default function App() {
           headers.Authorization = `Bearer ${teacherTokenRef.current}`;
         }
 
-        const res = await fetch('/api/exam/grade', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            presetId: selectedPresetRef.current,
-            orderedUids: currentQuestions.map((q) => q.uid),
-            answers: answersRef.current,
-            disqualified: isDisqualified,
-          }),
-        });
-
-        if (!res.ok) {
-          throw new Error('Gagal mengoreksi jawaban di server.');
-        }
-
-        const graded = (await res.json()) as GradeApiResponse;
+        const graded = await fetchJsonWithRetry<GradeApiResponse>(
+          '/api/exam/grade',
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              presetId: selectedPresetRef.current,
+              orderedUids: currentQuestions.map((q) => q.uid),
+              answers: answersRef.current,
+              disqualified: isDisqualified,
+            }),
+          },
+          3
+        );
         const now = new Date();
         const dateStr = new Intl.DateTimeFormat('id-ID', {
           day: '2-digit',
@@ -548,12 +629,27 @@ export default function App() {
     setIsLoadingExam(true);
 
     try {
-      const res = await fetch(`/api/exam/questions?preset=${encodeURIComponent(selectedPreset)}`);
-      if (!res.ok) {
-        throw new Error('Gagal memuat paket soal dari server.');
+      let baseQuestions: PublicQuestionItem[] = [];
+      try {
+        const data = await fetchJsonWithRetry<{ questions: PublicQuestionItem[] }>(
+          `/api/exam/questions?preset=${encodeURIComponent(selectedPreset)}`,
+          undefined,
+          3
+        );
+        baseQuestions = Array.isArray(data.questions) ? data.questions : [];
+        if (baseQuestions.length > 0) {
+          preloadedQuestionsRef.current[selectedPreset] = baseQuestions;
+        }
+      } catch (err) {
+        const cached = preloadedQuestionsRef.current[selectedPreset];
+        if (cached && cached.length > 0) {
+          baseQuestions = cached;
+        } else {
+          throw err;
+        }
       }
-      const data = (await res.json()) as { questions: PublicQuestionItem[] };
-      const prepared = prepareQuestions(data.questions, shuffleOnStart);
+
+      const prepared = prepareQuestions(baseQuestions, shuffleOnStart);
       if (prepared.length === 0) {
         throw new Error('Paket soal kosong.');
       }
@@ -573,8 +669,11 @@ export default function App() {
       soundFX.playPop();
       await enterFullscreen();
       setPhase('exam');
-    } catch {
-      setExamFetchError('Gagal mengambil soal dari server. Pastikan koneksi stabil dan coba lagi.');
+    } catch (err) {
+      const reason = err instanceof Error && err.message ? ` (${err.message})` : '';
+      setExamFetchError(
+        `Gagal mengambil soal dari server${reason}. Pastikan koneksi stabil dan coba lagi.`
+      );
     } finally {
       setIsLoadingExam(false);
     }
